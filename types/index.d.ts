@@ -181,6 +181,21 @@ export type StrataExplorerView = {
   error: string | null
 }
 
+/** One persona chosen for one agent loop on one MCP server; `agentId` is null for the main conversation. */
+export type StrataPersonaChoice = {
+  /** The middle of `mcp__<server>__<tool>`: the server the persona was chosen on. */
+  server: string
+  agentId: string | null
+  name: string
+}
+
+/** The personas chosen this session, and which session they belong to. */
+export type StrataPersonaState = {
+  /** The session the choices were loaded for; null before any hook looked. A session that differs loads its own from the store. */
+  sessionId: string | null
+  choices: StrataPersonaChoice[]
+}
+
 declare module 'claude-code' {
   interface PluginState {
     "strata-mod": {
@@ -204,6 +219,12 @@ declare module 'claude-code' {
       liveOverride: 'on' | 'off' | null
       /** The MCP server each document a mention completion offered came through, by id: a mention is read from there. Outlives a reload. */
       mentionServers: Shaped<Record<string, string>>
+      /**
+       * The persona each agent loop acts as on each Strata server. The main
+       * conversation's are also kept in the plugin's store, per session, so
+       * `/clear` and `--resume` keep them.
+       */
+      personas: Shaped<StrataPersonaState>
     }
   }
 }

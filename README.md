@@ -47,6 +47,14 @@ The `strata` CLI is optional. Only the live tier needs it.
 - **`@strata:`** in the prompt completes to a document from your Spaces. On
   submit, the document's text reaches Claude as context and the mention reads as
   the document's title and id.
+- **Personas.** `/strata persona <name>` makes this conversation act as one of
+  your personas on every Strata call: the module adds `persona` to each call,
+  and nothing else. A `persona` Claude passes itself is never replaced, and a
+  conversation that has chosen none adds nothing. `/strata persona` alone lists
+  your personas and Create new. Each subagent has its own persona, from its own
+  `use_persona` call: it does not take the conversation's. The band shows
+  `strata as <persona>`. The choice survives `/clear` and `claude --resume`.
+  A `use_persona` call Claude makes sets its persona the same way.
 - **Live, with the CLI.** When a `strata` CLI with `doc watch` is installed and
   signed in (`strata login`) to the deployment the document lives on, the pane
   follows the document live: edits appear as they land, collaborators show in
