@@ -30,21 +30,36 @@ export function withChoice(choices: readonly PersonaChoice[], choice: PersonaCho
   return next.filter(one => !dropped.has(one))
 }
 
-/** The main conversation's choices, by server: what is kept across `/clear` and `--resume`. */
+/** The main conversation's choices, by server: what is kept across `/clear` and `--resume`. A prototype-less record, so a server named `__proto__` is a key like any other. */
 export function mainChoices(choices: readonly PersonaChoice[]): Record<string, string> {
-  const main: Record<string, string> = {}
+  const main: Record<string, string> = Object.create(null) as Record<string, string>
   for (const one of choices) if (one.agentId === null) main[one.server] = one.name
   return main
 }
 
-/** The main conversation's choices read from what the store holds; anything that is not server-to-name pairs reads as none. */
+/** What the store keeps for one session: its main-conversation choices, and when they were last written. */
+export type StoredPersonas = { at: number; choices: Record<string, string> }
+
+/** The store's row for one session, as written. */
+export function storedPersonas(choices: readonly PersonaChoice[], at: number): StoredPersonas {
+  return { at, choices: mainChoices(choices) }
+}
+
+/** The main conversation's choices read from a store row; anything that is not server-to-name pairs reads as none. */
 export function choicesFromStored(stored: unknown): PersonaChoice[] {
-  if (typeof stored !== 'object' || stored === null || Array.isArray(stored)) return []
+  const held = typeof stored === 'object' && stored !== null ? (stored as { choices?: unknown }).choices : null
+  if (typeof held !== 'object' || held === null || Array.isArray(held)) return []
   const choices: PersonaChoice[] = []
-  for (const [server, name] of Object.entries(stored)) {
+  for (const [server, name] of Object.entries(held)) {
     if (server !== '' && typeof name === 'string' && name !== '') choices.push({ server, agentId: null, name })
   }
   return choices
+}
+
+/** When a store row was last written; 0 for a row that says none, so it is the first to go. */
+export function writtenAt(stored: unknown): number {
+  const at = typeof stored === 'object' && stored !== null ? (stored as { at?: unknown }).at : null
+  return typeof at === 'number' && Number.isFinite(at) ? at : 0
 }
 
 /**
@@ -66,17 +81,16 @@ function jsonOf(text: string): unknown {
 }
 
 /**
- * The name a successful `use_persona` or `create_persona` answered, as the
- * server spells it; the name asked for when the answer is not in the usual
- * shape. Null when neither holds a name.
+ * The name a Strata server's `use_persona` or `create_persona` answered: the
+ * `name` of its structured result. Null for any other answer, so a server
+ * that has a tool of that name and answers otherwise is not taken for Strata,
+ * and the name asked for is never taken in its place.
  */
-export function personaNameIn(answer: string | undefined, asked: unknown): string | null {
+export function personaNameIn(answer: string | undefined): string | null {
   const value = answer === undefined ? null : jsonOf(answer)
-  if (typeof value === 'object' && value !== null && typeof (value as { name?: unknown }).name === 'string') {
-    const named = (value as { name: string }).name.trim()
-    if (named !== '') return named
-  }
-  return typeof asked === 'string' && asked.trim() !== '' ? asked.trim() : null
+  if (typeof value !== 'object' || value === null || typeof (value as { name?: unknown }).name !== 'string') return null
+  const named = (value as { name: string }).name.trim()
+  return named === '' ? null : named
 }
 
 /** The persona names a `list_personas` answer holds, in the server's order. */

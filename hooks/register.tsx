@@ -65,7 +65,8 @@ import {
   viewOf,
 } from './pane'
 import { clip, deploymentOf, idIn, infoOf, mentionSpans, quoteForPrompt, searchResults, serverOf, textOf, threadsOf, toolOf } from './strata'
-import { bandPersona, choiceOf, choicesFromStored, isPersonaTool, mainChoices, personaNameIn, personaNames, withChoice } from './persona'
+import { bandPersona, choiceOf, choicesFromStored, isPersonaTool, mainChoices, personaNameIn, personaNames, storedPersonas, withChoice, writtenAt } from './persona'
+import type { PersonaChoice } from './persona'
 import { describeRoster, parseWatchEvent, takeLines, withArrival, withDeparture } from './watch'
 import type { WatchEvent } from './watch'
 
@@ -91,8 +92,6 @@ const SERVER_KEY = 'strata'
 let defaultServer = SERVER_KEY
 /** The store key of the main conversation's personas for one session. One key per session: no write reads another session's. */
 const personaKey = (sessionId: string): string => `personas:${sessionId}`
-/** The store key of the personas a `/clear` hands to the session that follows it. */
-const PERSONA_CARRY_KEY = 'personas-carry'
 /** How many sessions' personas the store keeps: the newest. */
 const PERSONA_SESSIONS_KEPT = 50
 /** How many `@strata:` mentions one prompt expands. */
@@ -2130,50 +2129,78 @@ async function readMention($: Engine, via: string, id: string): Promise<ReadResu
 // ---- The persona on Strata calls ----------------------------------------
 
 /**
+ * What a `/clear` hands to the session after it, in this process only: the
+ * ending session's main-conversation choices. A `/clear` ends the session with
+ * no `session.start`, and the next one has a new id, so its choices cannot be
+ * read from the store. Held in memory, never in the store, so no other process
+ * can take it or delete it. A reload of the module drops it.
+ */
+let personaCarry: PersonaChoice[] | null = null
+
+/** The load of this session's choices, once begun: reset when a session ends or a load fails, so the next call loads again. */
+let personaSessionReady: Promise<void> | null = null
+
+/** Write one session's row and keep at most `PERSONA_SESSIONS_KEPT` rows, the newest by their own timestamp. */
+async function writePersonaRow($: Engine, sessionId: string, choices: readonly PersonaChoice[]): Promise<void> {
+  const now = await $.clock.now()
+  await $.store.set(personaKey(sessionId), storedPersonas(choices, now))
+  const keys = (await $.store.keys()).filter(key => key.startsWith('personas:') && key !== personaKey(sessionId))
+  if (keys.length < PERSONA_SESSIONS_KEPT) return
+  const rows = await Promise.all(keys.map(async key => ({ key, at: writtenAt(await $.store.get(key)) })))
+  rows.sort((left, right) => left.at - right.at)
+  for (const row of rows.slice(0, rows.length - (PERSONA_SESSIONS_KEPT - 1))) await $.store.delete(row.key)
+}
+
+/**
  * Bring the persona state to the session the engine runs now. The state
  * holds one session's choices: after a `/clear` (a new session id, no
  * `session.start`) or a resume in a new process, the main conversation's
- * choices come from the store: the session's own key, else the ones the
- * `/clear` left to the session after it. Subagent choices are not carried:
- * their loops end with the session. Answers the session's id.
+ * choices come from the session's own store row, else from what this
+ * process's `/clear` carried. Subagent choices are not carried: their loops
+ * end with the session. A failed read throws: the load is not done.
+ * Answers the session's id.
  */
 async function adoptPersonaSession($: Engine): Promise<string> {
   const id = await $.session.id()
   await step(async () => {
     if ((await read($, personas)).sessionId === id) return
     const own = choicesFromStored(await $.store.get(personaKey(id)))
-    const carried = own.length > 0 ? [] : choicesFromStored(await $.store.get(PERSONA_CARRY_KEY))
+    const carried = own.length === 0 && personaCarry !== null ? personaCarry : []
     const main = own.length > 0 ? own : carried
+    if (carried.length > 0) await writePersonaRow($, id, main)
+    personaCarry = null
     await update($, personas, (): StrataPersonaState => ({ sessionId: id, choices: main }))
-    if (carried.length > 0) {
-      await $.store.set(personaKey(id), mainChoices(main))
-      await $.store.delete(PERSONA_CARRY_KEY)
-    }
   })
   return id
 }
 
-/** The load of this session's choices, once begun: reset when a session ends, so the one after it loads its own. */
-let personaSessionReady: Promise<void> | null = null
-
 /**
  * Make `name` the persona of one agent loop (`agentId` null for the main
- * conversation) on one server. One step on the queue, so two choices at once
- * are two choices in order. The main conversation's are written through to
- * the store under the session's own key: no write reads another session's.
+ * conversation) on one server, in the session `sessionId` that asked: taken
+ * before the call went out, so a late answer saves to the session that asked,
+ * not to one that began since. One step on the queue, so two choices at once
+ * are two choices in order. The main conversation's are written through to the
+ * store under the session's own key.
  */
-async function choosePersona($: Engine, via: string, agentId: string | null, name: string): Promise<void> {
-  const id = await adoptPersonaSession($)
+async function choosePersona($: Engine, sessionId: string, via: string, agentId: string | null, name: string): Promise<void> {
+  await adoptPersonaSession($).catch(noop)
   await step(async () => {
-    const next = await update($, personas, (state): StrataPersonaState => ({ sessionId: id, choices: withChoice(state.choices, { server: via, agentId, name }) }))
-    if (agentId === null) await $.store.set(personaKey(id), mainChoices(next.choices))
+    const held = await read($, personas)
+    if (held.sessionId === sessionId) {
+      const next = await update($, personas, (state): StrataPersonaState => ({ sessionId, choices: withChoice(state.choices, { server: via, agentId, name }) }))
+      if (agentId === null) await writePersonaRow($, sessionId, next.choices)
+      return
+    }
+    // The session moved on while the call was out: a subagent's loop ended with it, and the main conversation's choice goes to its own row.
+    if (agentId !== null) return
+    const row = choicesFromStored(await $.store.get(personaKey(sessionId)))
+    await writePersonaRow($, sessionId, withChoice(row, { server: via, agentId: null, name }))
   })
 }
 
 /** The main conversation's personas the store holds for this session, for a draw that may not write the state. */
-async function storedPersonas($: Engine): Promise<ReturnType<typeof choicesFromStored>> {
-  const own = choicesFromStored(await $.store.get(personaKey(await $.session.id())))
-  return own.length > 0 ? own : choicesFromStored(await $.store.get(PERSONA_CARRY_KEY))
+async function storedPersonasOf($: Engine): Promise<PersonaChoice[]> {
+  return choicesFromStored(await $.store.get(personaKey(await $.session.id())))
 }
 
 /** The persona the band names: the state's, or the store's when the state has not caught up with the session yet. */
@@ -2181,16 +2208,17 @@ async function personaShown($: Engine): Promise<string | null> {
   const preferred = (await read($, server)) ?? defaultServer
   const held = bandPersona((await read($, personas)).choices, preferred)
   if (held !== null) return held
-  return bandPersona(await storedPersonas($).catch(() => []), preferred)
+  return bandPersona(await storedPersonasOf($).catch(() => []), preferred)
 }
 
 /** `/strata persona <name>`: the persona must exist; the session acts as it from now on. */
 async function switchPersona($: Engine, via: string, name: string): Promise<{ text: string }> {
+  const sessionId = await $.session.id()
   const answer = await $.mcp.call(via, 'use_persona', { name })
   if (answer.isError) return { text: `Strata persona not changed: ${clip(textOf(answer).replace(/\s+/g, ' '), 240)}` }
-  const resolved = personaNameIn(textOf(answer), name)
+  const resolved = personaNameIn(textOf(answer))
   if (resolved === null) return { text: 'Strata persona not changed: the server named none.' }
-  await choosePersona($, via, null, resolved)
+  await choosePersona($, sessionId, via, null, resolved)
   return { text: `Strata persona: ${resolved}. Strata calls in this conversation now carry it.` }
 }
 
@@ -2223,11 +2251,12 @@ async function pickPersona($: Engine, via: string, canGoBack: boolean): Promise<
   const name = typed.trim()
   if (name === 'Back' && canGoBack) return pickPersona($, via, false)
   if (name === '' || name === 'Cancel' || name === 'Back') return { text: 'Strata persona not changed.' }
+  const sessionId = await $.session.id()
   const created = await $.mcp.call(via, 'create_persona', { name })
   if (created.isError) return { text: `Strata persona not created: ${clip(textOf(created).replace(/\s+/g, ' '), 240)}` }
-  const resolved = personaNameIn(textOf(created), name)
+  const resolved = personaNameIn(textOf(created))
   if (resolved === null) return { text: 'Strata persona not created: the server named none.' }
-  await choosePersona($, via, null, resolved)
+  await choosePersona($, sessionId, via, null, resolved)
   return { text: `Strata persona ${resolved} created. Strata calls in this conversation now carry it.` }
 }
 
@@ -2248,12 +2277,6 @@ export const register: Register = (on, options) => {
       description: 'Strata: the explorer and review queue, the document pane, the band, or the live watch',
       argumentHint: '[doc|close|refresh|band|live|persona]',
     })
-    // A fresh session has no `/clear` before it: what a `/clear` left to the next session is not this one's.
-    void (async () => {
-      await $.store.delete(PERSONA_CARRY_KEY)
-      const old = (await $.store.keys()).filter(key => key.startsWith('personas:'))
-      for (const key of old.slice(0, Math.max(0, old.length - PERSONA_SESSIONS_KEPT))) await $.store.delete(key)
-    })().catch(noop)
     // The `/mcp` name holds colons; tool names and `$.mcp.call` take underscores.
     const connected = await $.mcp.connect(SERVER_KEY).catch(() => null)
     if (connected?.isConnected === true) defaultServer = connected.server.replaceAll(':', '_')
@@ -2293,16 +2316,18 @@ export const register: Register = (on, options) => {
 
   on('session.end', async ($, e, next) => {
     // A `/clear` goes on in this process under another session, with no
-    // `session.start`: what the ending session chose is left for the one after
-    // it. Any other end leaves nothing: the next session starts as it was.
+    // `session.start`: what the ending session chose is kept in memory for the
+    // one after it. Any other end leaves nothing: the next session starts as it was.
     personaSessionReady = null
-    try {
-      const held = await read($, personas)
-      const main = held.sessionId === e.sessionId ? mainChoices(held.choices) : mainChoices(choicesFromStored(await $.store.get(personaKey(e.sessionId))))
-      if (e.reason === 'clear' && Object.keys(main).length > 0) await $.store.set(PERSONA_CARRY_KEY, main)
-      else await $.store.delete(PERSONA_CARRY_KEY)
-    } catch {
-      // A store that fails loses the carry, never the session's end.
+    personaCarry = null
+    if (e.reason === 'clear') {
+      try {
+        const held = await read($, personas)
+        const main = held.sessionId === e.sessionId ? held.choices : choicesFromStored(await $.store.get(personaKey(e.sessionId)))
+        personaCarry = main.some(one => one.agentId === null) ? main.filter(one => one.agentId === null) : null
+      } catch {
+        // A store that fails loses the carry, never the session's end.
+      }
     }
     // The session's watch ends with it. After a `/clear` or a resume the
     // process goes on under another session, with no `session.start` for
@@ -2486,20 +2511,30 @@ export const register: Register = (on, options) => {
     if (via === null || tool === null) return next(e)
     const agentId = (e as { agentId?: string }).agentId ?? null
     if (isPersonaTool(tool)) {
+      // Taken before the call goes out: a late answer is the session's that asked.
+      const sessionId = tool === 'use_persona' ? await $.session.id().catch(() => null) : null
+      // The call runs once. Nothing here is caught around it, and nothing after it can run it again.
       const ran = await next(e)
-      // The name a loop asked to act as, once the server knew it: a refusal or an unknown name changes nothing.
-      if (tool !== 'use_persona' || ran.deny !== undefined || ran.isError === true || typeof ran.text !== 'string') return ran
-      const name = personaNameIn(ran.text, (e as { name?: unknown }).name)
-      if (name !== null) await choosePersona($, via, agentId, name)
+      if (sessionId === null || ran.deny !== undefined || ran.isError === true || typeof ran.text !== 'string') return ran
+      // The name a Strata server answered, once it knew the persona: a refusal, an unknown name or another server's answer changes nothing.
+      const name = personaNameIn(ran.text)
+      if (name !== null) await choosePersona($, sessionId, via, agentId, name).catch(noop)
       return ran
     }
-    if ('persona' in e) return next(e)
-    // The session's choices are loaded once per session, not asked for on every call; a session that cannot say which it is has no choices.
-    personaSessionReady ??= adoptPersonaSession($).then(noop, noop)
-    await personaSessionReady
-    const name = choiceOf((await read($, personas)).choices, via, agentId)
-    return name === null ? next(e) : next({ ...e, persona: name } as typeof e)
-  }).catch(($, e, next) => next(e))
+    let forwarded = e
+    if (!('persona' in e)) {
+      try {
+        // The session's choices are loaded once per session, not asked for on every call. A failed load is tried again on the next call.
+        personaSessionReady ??= adoptPersonaSession($).then(noop)
+        await personaSessionReady
+        const name = choiceOf((await read($, personas)).choices, via, agentId)
+        if (name !== null) forwarded = { ...e, persona: name } as typeof e
+      } catch {
+        personaSessionReady = null
+      }
+    }
+    return next(forwarded)
+  })
 
   on('tool.call', { tool: /^mcp__.+__read_document$/ }, async ($, e, next) => {
     const sessionAt = sessionSeq
