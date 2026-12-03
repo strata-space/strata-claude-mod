@@ -344,9 +344,9 @@ test('a watch declined on a failed lookup starts once a poll learns the document
   await clock.settle()
   // Declined: the deployment could not be learned.
   expect(spawned).toEqual([])
-  // The server answers again. The revision poll (every ten seconds) learns the link: the watch is reconciled, and starts.
+  // The server answers again. The revision poll (every minute) learns the link: the watch is reconciled, and starts.
   isRefusing = false
-  await clock.advance(10_000)
+  await clock.advance(60_000)
   await clock.settle()
   expect(spawned.length).toBe(1)
   release()
