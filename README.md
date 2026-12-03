@@ -60,7 +60,7 @@ The `strata` CLI is optional. Only the live tier needs it.
   follows the document live: edits appear as they land, collaborators show in
   the header, and the section your cursor is in shows as your presence in the
   web editor. `/strata live` reports or switches it (`/strata live off`).
-  Without the CLI the pane polls revisions over MCP instead.
+  Without the CLI the pane polls its revision over MCP once a minute instead, and the documents Claude read are checked when a prompt is sent and when a turn ends.
 
 ## Options
 

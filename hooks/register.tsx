@@ -73,8 +73,8 @@ import type { WatchEvent } from './watch'
 const DOC_PANE = 'strata-doc'
 const EXPLORER_PANE = 'strata-space'
 const REVIEW_LIMIT = 50
-/** How often the band checks whether a document in the ledger moved. */
-const POLL_MS = 10_000
+/** How often the clock checks the revision of the pane's document, when nothing else reports it. */
+const PANE_POLL_MS = 60_000
 /** How many ledger documents one check asks about: the most recently read. */
 const POLL_DOCS = 5
 /** The token budget a fetch of the pane's asks for, so the whole text comes back. */
@@ -1191,34 +1191,82 @@ let isPolling = false
 let pollAgain = false
 /** The servers that showed they predate `find` with `intent: 'info'`: not asked again this process; another server is asked all the same. */
 const pollUnsupported = new Set<string>()
+/** Whether the clock that checks the pane's revision is set; a reload brings a fresh module, and with it a fresh clock. */
+let isPaneClockRunning = false
 
-/** Check the revisions of the documents read and shown; one check at a time, and once more when asked during one. */
-async function checkRevisions($: Engine): Promise<void> {
+/** The part of the revision check a caller asks for: the pane's document (the clock), or the ledger's documents (a turn). */
+type PollPart = 'pane' | 'ledger'
+
+/** The parts asked for while a check ran: run once more when the check ends. */
+const pendingParts = new Set<PollPart>()
+
+/** Check the revisions of the documents read and shown; one check at a time, and once more for the parts asked during one. */
+async function checkRevisions($: Engine, part: PollPart): Promise<void> {
   if (isPolling) {
-    pollAgain = true
+    pendingParts.add(part)
     return
   }
   isPolling = true
   try {
-    do {
-      pollAgain = false
-      await pollOnce($)
-    } while (pollAgain)
+    let parts: PollPart[] = [part]
+    while (parts.length > 0) {
+      for (const next of parts) {
+        if (next === 'pane') await pollPane($)
+        else await pollLedger($)
+      }
+      parts = [...pendingParts]
+      pendingParts.clear()
+    }
   } finally {
     isPolling = false
   }
 }
 
+/** Whether the watch reports a document's revisions now: it follows the pane's document and is connected. Starting, reconnecting or failed, it reports nothing, and the polls cover the document meanwhile. */
+function isLiveDocument(shown: StrataDocView | null, via: string, id: string): boolean {
+  return (
+    watching !== null &&
+    watching.id === id &&
+    watching.server === via &&
+    shown !== null &&
+    isViewOf(shown, { id, server: via }) &&
+    shown.live === 'connected'
+  )
+}
+
+/**
+ * Ask the server for the current revision of the pane's document, on the
+ * clock: when the model never read it (an explorer pick), or read a newer
+ * revision than the pane draws (a mention), the pane is marked on its own,
+ * apart from the model's ledger. Nothing is asked when no pane is open, or
+ * when the watch reports the document and the server's link for it is known.
+ */
+async function pollPane($: Engine): Promise<void> {
+  const sessionAt = sessionSeq
+  const shown = await read($, doc)
+  if (shown === null || (await read($, paneState)) !== 'open') return
+  const isWatched = isLiveDocument(shown, shown.server, shown.id)
+  if ((isWatched && knownUrls.has(urlKey(shown.server, shown.id))) || pollUnsupported.has(shown.server)) return
+  try {
+    const answer = await $.mcp.call(shown.server, 'find', { intent: 'info', scope: { type: 'document', id: shown.id } })
+    const text = textOf(answer)
+    // A server from before `info` on a document: not asked again.
+    if (answer.isError && /intent|scope|invalid|unknown/i.test(text)) pollUnsupported.add(shown.server)
+    const info = answer.isError ? null : infoOf(text)
+    if (info !== null) await markNewer($, shown.server, shown.id, info, sessionAt)
+  } catch {
+    // Nothing to mark; the next poll asks again.
+  }
+}
+
 /**
  * Ask the server for the current revision of the most recently read
- * documents, and of the pane's document: when the model never read it (an
- * explorer pick), or read a newer revision than the pane draws (a mention),
- * the pane is marked on its own, apart from the model's ledger.
+ * documents, a bounded batch per call, on a turn's start and end.
  */
-async function pollOnce($: Engine): Promise<void> {
+async function pollLedger($: Engine): Promise<void> {
   const sessionAt = sessionSeq
   const list = await read($, ledger)
-  // A bounded batch per tick, rotating through the ledger so every document
+  // A bounded batch per call, rotating through the ledger so every document
   // the model read is checked in turn, not the newest few over and over.
   const polled: StrataLoadedDoc[] = []
   if (list.length > 0) {
@@ -1230,33 +1278,7 @@ async function pollOnce($: Engine): Promise<void> {
     pollOffset = (start + POLL_DOCS) % list.length
   }
   const shown = await read($, doc)
-  // Whether the watch reports a document's revisions now: it follows the
-  // pane's document and is connected. Starting, reconnecting or failed, it
-  // reports nothing, and the polls cover the document meanwhile.
-  const isLive = (via: string, id: string): boolean =>
-    watching !== null &&
-    watching.id === id &&
-    watching.server === via &&
-    shown !== null &&
-    isViewOf(shown, { id, server: via }) &&
-    shown.live === 'connected'
-  if (shown !== null) {
-    const isWatched = isLive(shown.server, shown.id)
-    // Asked about on its own when the ledger polls below will not: not among
-    // their rows (the document through the pane's own server), or followed by
-    // the watch, which reports revisions but not the server's link for it
-    // (asked once, then, until the link is known).
-    const isPolledBelow = !isWatched && polled.some(row => row.id === shown.id && row.server === shown.server)
-    if (!isPolledBelow && !(isWatched && knownUrls.has(urlKey(shown.server, shown.id))) && !pollUnsupported.has(shown.server)) {
-      try {
-        const answer = await $.mcp.call(shown.server, 'find', { intent: 'info', scope: { type: 'document', id: shown.id } })
-        const info = answer.isError ? null : infoOf(textOf(answer))
-        if (info !== null) await markNewer($, shown.server, shown.id, info, sessionAt)
-      } catch {
-        // Nothing to mark; the next poll asks again.
-      }
-    }
-  }
+  const isLive = (via: string, id: string): boolean => isLiveDocument(shown, via, id)
   for (const row of polled) {
     // A connected watch reports this document's revisions itself; a server without `info` is not asked.
     if (isLive(row.server, row.id) || pollUnsupported.has(row.server)) continue
@@ -2280,9 +2302,13 @@ export const register: Register = (on, options) => {
     // The `/mcp` name holds colons; tool names and `$.mcp.call` take underscores.
     const connected = await $.mcp.connect(SERVER_KEY).catch(() => null)
     if (connected?.isConnected === true) defaultServer = connected.server.replaceAll(':', '_')
-    $.clock.every(POLL_MS, () => {
-      void checkRevisions($).catch(noop)
-    })
+    // One clock for the module: a later session start (a resume) must not add a second.
+    if (!isPaneClockRunning) {
+      isPaneClockRunning = true
+      $.clock.every(PANE_POLL_MS, () => {
+        void checkRevisions($, 'pane').catch(noop)
+      })
+    }
     // A start is a reload too (an option changed, the module was edited): the
     // engine ended the previous module's child, so the live state it left in
     // the pane is taken down before the CLI is probed again, and so is the
@@ -2345,6 +2371,8 @@ export const register: Register = (on, options) => {
     // Work out across the change brings nothing into the next session: counted in a step, behind every step of this one.
     await step(async () => {
       sessionSeq += 1
+      // A ledger check asked during the ending session is not the next one's to run.
+      pendingParts.delete('ledger')
     })
     try {
       return await next(e)
@@ -2755,6 +2783,8 @@ export const register: Register = (on, options) => {
     // a pasted log or an address, where one is a literal to explain.
     const origin = (e as { origin?: { kind?: string } }).origin?.kind
     if (origin !== undefined && origin !== 'composer' && origin !== 'bridge') return next(e)
+    // The ledger is checked as the turn starts, before the mention work, not awaited.
+    void checkRevisions($, 'ledger').catch(noop)
     const sessionAt = sessionSeq
     const spans = mentionSpans(e.text)
     const ids = [...new Set(spans.map(span => span.id))].slice(0, MENTION_LIMIT)
@@ -2888,7 +2918,7 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    void checkRevisions($).catch(noop)
+    void checkRevisions($, 'ledger').catch(noop)
     return next(e)
   })
 
