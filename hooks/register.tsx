@@ -1191,6 +1191,8 @@ let isPolling = false
 let pollAgain = false
 /** The servers that showed they predate `find` with `intent: 'info'`: not asked again this process; another server is asked all the same. */
 const pollUnsupported = new Set<string>()
+/** Whether the clock that checks the pane's revision is set; a reload brings a fresh module, and with it a fresh clock. */
+let isPaneClockRunning = false
 
 /** The part of the revision check a caller asks for: the pane's document (the clock), or the ledger's documents (a turn). */
 type PollPart = 'pane' | 'ledger'
@@ -1247,7 +1249,10 @@ async function pollPane($: Engine): Promise<void> {
   if ((isWatched && knownUrls.has(urlKey(shown.server, shown.id))) || pollUnsupported.has(shown.server)) return
   try {
     const answer = await $.mcp.call(shown.server, 'find', { intent: 'info', scope: { type: 'document', id: shown.id } })
-    const info = answer.isError ? null : infoOf(textOf(answer))
+    const text = textOf(answer)
+    // A server from before `info` on a document: not asked again.
+    if (answer.isError && /intent|scope|invalid|unknown/i.test(text)) pollUnsupported.add(shown.server)
+    const info = answer.isError ? null : infoOf(text)
     if (info !== null) await markNewer($, shown.server, shown.id, info, sessionAt)
   } catch {
     // Nothing to mark; the next poll asks again.
@@ -2297,9 +2302,13 @@ export const register: Register = (on, options) => {
     // The `/mcp` name holds colons; tool names and `$.mcp.call` take underscores.
     const connected = await $.mcp.connect(SERVER_KEY).catch(() => null)
     if (connected?.isConnected === true) defaultServer = connected.server.replaceAll(':', '_')
-    $.clock.every(PANE_POLL_MS, () => {
-      void checkRevisions($, 'pane').catch(noop)
-    })
+    // One clock for the module: a later session start (a resume) must not add a second.
+    if (!isPaneClockRunning) {
+      isPaneClockRunning = true
+      $.clock.every(PANE_POLL_MS, () => {
+        void checkRevisions($, 'pane').catch(noop)
+      })
+    }
     // A start is a reload too (an option changed, the module was edited): the
     // engine ended the previous module's child, so the live state it left in
     // the pane is taken down before the CLI is probed again, and so is the
@@ -2362,6 +2371,8 @@ export const register: Register = (on, options) => {
     // Work out across the change brings nothing into the next session: counted in a step, behind every step of this one.
     await step(async () => {
       sessionSeq += 1
+      // A ledger check asked during the ending session is not the next one's to run.
+      pendingParts.delete('ledger')
     })
     try {
       return await next(e)
